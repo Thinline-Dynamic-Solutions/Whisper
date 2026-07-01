@@ -8,6 +8,9 @@ import argparse
 import tempfile
 import subprocess
 import gc
+import warnings
+
+warnings.filterwarnings("ignore", category=RuntimeWarning, module="faster_whisper")
 from collections import Counter
 from typing import Optional, List
 
@@ -31,11 +34,20 @@ SAMPLE_RATE = 16000
 _transcription_count = 0
 
 
+def _default_compute_type(device: str) -> str:
+    # float16 gives the best accuracy for large-v3 on CUDA; int8 is the
+    # sensible CPU fallback. Overridable via WHISPER_COMPUTE_TYPE.
+    if device.startswith("cuda"):
+        return "float16"
+    return "int8"
+
+
 @app.on_event("startup")
 async def load_whisper_model():
     global model
-    model_name = os.environ.get("WHISPER_MODEL", "large-v3")
-    device     = os.environ.get("WHISPER_DEVICE", "cuda" if torch.cuda.is_available() else "cpu")
+    model_name   = os.environ.get("WHISPER_MODEL", "large-v3")
+    device       = os.environ.get("WHISPER_DEVICE", "cuda" if torch.cuda.is_available() else "cpu")
+    compute_type = os.environ.get("WHISPER_COMPUTE_TYPE") or _default_compute_type(device)
 
     logging.basicConfig(
         level=logging.INFO,
@@ -43,12 +55,15 @@ async def load_whisper_model():
         datefmt="%H:%M:%S",
     )
 
-    logging.info(f"Loading Whisper model '{model_name}' on device '{device}' (pid {os.getpid()})...")
+    logging.info(
+        f"Loading Whisper model '{model_name}' on device '{device}' "
+        f"(compute_type={compute_type}, pid {os.getpid()})..."
+    )
 
     model = WhisperModel(
         model_name,
         device=device,
-        compute_type="float16"
+        compute_type=compute_type,
     )
 
     app.register_model("whisper-1", model_name)
@@ -87,17 +102,36 @@ BEEP_PATTERNS = [
 def _run_ffmpeg(cmd: List[str]) -> None:
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 
+# Voice-optimized filter chain for narrowband FM radio / scanner audio.
+# Tuned for intelligibility of weak, quiet dispatch traffic:
+#   highpass=200   -> remove rumble/hum/CTCSS below the voice band
+#   lowpass=3800   -> strip hiss above the radio voice band (~300-3400 Hz)
+#   afftdn         -> FFT-based broadband noise reduction
+#   dynaudnorm     -> dynamically boost quiet speech to a consistent level
+#   alimiter       -> hard-limit peaks to avoid clipping distortion
+# Override the whole chain via WHISPER_AUDIO_FILTER (empty string disables it).
+DEFAULT_AUDIO_FILTER = (
+    "highpass=f=200,"
+    "lowpass=f=3800,"
+    "afftdn=nf=-25,"
+    "dynaudnorm=f=200:g=15:p=0.9:m=10,"
+    "alimiter=limit=0.95"
+)
+
+def _audio_filter() -> str:
+    val = os.environ.get("WHISPER_AUDIO_FILTER")
+    return DEFAULT_AUDIO_FILTER if val is None else val
+
 def ffmpeg_to_wav_mono_16k(in_path: str, out_path: str) -> None:
-    _run_ffmpeg([
-        "ffmpeg", "-y",
-        "-i", in_path,
-        "-ac", "1",
-        "-ar", str(SAMPLE_RATE),
-        out_path
-    ])
+    cmd = ["ffmpeg", "-y", "-i", in_path, "-ac", "1", "-ar", str(SAMPLE_RATE)]
+    af = _audio_filter().strip()
+    if af:
+        cmd += ["-af", af]
+    cmd.append(out_path)
+    _run_ffmpeg(cmd)
 
 # ----------------------------
-# Audio pre-processing (UNCHANGED)
+# Audio pre-processing
 # ----------------------------
 
 def load_and_preprocess_audio(wav_path: str) -> np.ndarray:
@@ -113,12 +147,15 @@ def load_and_preprocess_audio(wav_path: str) -> np.ndarray:
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
 
+    # Safety high-pass in case the ffmpeg filter chain is disabled.
     sos = signal.butter(5, 100 / (rate / 2), btype="high", output="sos")
     audio = signal.sosfilt(sos, audio).astype(np.float32)
 
-    percentile_val = np.percentile(np.abs(audio), 95)
-    if percentile_val > 0:
-        audio = audio / percentile_val
+    # Peak-normalize toward a consistent level without hard-clipping the
+    # loud portions (ffmpeg's dynaudnorm/alimiter already leveled the body).
+    peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+    if peak > 0:
+        audio = (audio / peak) * 0.97
         audio = np.clip(audio, -1.0, 1.0)
 
     return audio.astype(np.float32)
@@ -161,6 +198,61 @@ def filter_text(text: str, duration: float) -> Optional[str]:
     return text
 
 # ----------------------------
+# Decoding configuration
+# ----------------------------
+
+def _env_bool(name: str, default: bool) -> bool:
+    val = os.environ.get(name)
+    if val is None:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+# Temperature fallback: Whisper retries with higher temperatures when a decode
+# looks degenerate (per compression_ratio / log_prob thresholds).
+TEMPERATURE_FALLBACK = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
+
+def build_decode_kwargs(
+    language: Optional[str],
+    prompt: Optional[str],
+    temperature: float,
+    beam_size: int,
+    best_of: int,
+    task: str,
+) -> dict:
+    kwargs = dict(
+        task=task,
+        language=language,
+        initial_prompt=prompt,
+        beam_size=beam_size,
+        best_of=best_of,
+        # Short, independent radio bursts: conditioning on prior text is the
+        # main driver of runaway repetition/hallucination, so disable it.
+        condition_on_previous_text=_env_bool("WHISPER_CONDITION_ON_PREV", False),
+        # Degenerate-output detection + temperature fallback.
+        temperature=[temperature] if temperature and temperature > 0 else list(TEMPERATURE_FALLBACK),
+        compression_ratio_threshold=_env_float("WHISPER_COMPRESSION_RATIO_THRESHOLD", 2.4),
+        log_prob_threshold=_env_float("WHISPER_LOGPROB_THRESHOLD", -1.0),
+        no_speech_threshold=_env_float("WHISPER_NO_SPEECH_THRESHOLD", 0.6),
+    )
+
+    if _env_bool("WHISPER_VAD_FILTER", True):
+        kwargs["vad_filter"] = True
+        kwargs["vad_parameters"] = dict(
+            # Lower threshold keeps weak/quiet transmissions; trim only clear dead air.
+            threshold=_env_float("WHISPER_VAD_THRESHOLD", 0.35),
+            min_silence_duration_ms=int(_env_float("WHISPER_VAD_MIN_SILENCE_MS", 500)),
+            speech_pad_ms=int(_env_float("WHISPER_VAD_SPEECH_PAD_MS", 300)),
+        )
+
+    return kwargs
+
+# ----------------------------
 # TRANSCRIPTION (ADAPTED CLEANLY)
 # ----------------------------
 
@@ -198,9 +290,14 @@ async def transcribe_audio(
 
         segments, info = model.transcribe(
             transcribe_input,
-            beam_size=beam_size,
-            language=language,
-            initial_prompt=prompt
+            **build_decode_kwargs(
+                language=language,
+                prompt=prompt,
+                temperature=temperature,
+                beam_size=beam_size,
+                best_of=best_of,
+                task=task,
+            ),
         )
 
         text = " ".join([seg.text.strip() for seg in segments])
@@ -276,11 +373,13 @@ async def transcriptions(
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("-m", "--model",   default="large-v3")
-    parser.add_argument("-d", "--device",  default="auto")
-    parser.add_argument("-P", "--port",    default=8000, type=int)
-    parser.add_argument("-H", "--host",    default="0.0.0.0")
-    parser.add_argument("-w", "--workers", default=1, type=int)
+    parser.add_argument("-m", "--model",        default="large-v3")
+    parser.add_argument("-d", "--device",       default="auto")
+    parser.add_argument("-c", "--compute-type", default=None,
+                        help="int8, float16, int8_float16, float32 (default: float16 on CUDA, int8 on CPU)")
+    parser.add_argument("-P", "--port",         default=8000, type=int)
+    parser.add_argument("-H", "--host",         default="0.0.0.0")
+    parser.add_argument("-w", "--workers",      default=1, type=int)
     return parser.parse_args(argv)
 
 
@@ -291,10 +390,14 @@ if __name__ == "__main__":
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    os.environ["WHISPER_MODEL"]  = args.model
-    os.environ["WHISPER_DEVICE"] = device
+    compute_type = args.compute_type or _default_compute_type(device)
 
-    print(f"Starting Whisper server: model={args.model} device={device} workers={args.workers}")
+    os.environ["WHISPER_MODEL"]        = args.model
+    os.environ["WHISPER_DEVICE"]       = device
+    os.environ["WHISPER_COMPUTE_TYPE"] = compute_type
+
+    print(f"Starting Whisper server: model={args.model} device={device} "
+          f"compute_type={compute_type} workers={args.workers}")
 
     uvicorn.run(
         "whisper_server:app",
