@@ -67,6 +67,8 @@ async def load_whisper_model():
     )
 
     app.register_model("whisper-1", model_name)
+    app.register_model("whisper-large-v3", model_name)
+    app.register_model("large-v3", model_name)
     logging.info(f"Model '{model_name}' ready (pid {os.getpid()})")
 
 
@@ -102,19 +104,16 @@ BEEP_PATTERNS = [
 def _run_ffmpeg(cmd: List[str]) -> None:
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 
-# Voice-optimized filter chain for narrowband FM radio / scanner audio.
-# Tuned for intelligibility of weak, quiet dispatch traffic:
-#   highpass=200   -> remove rumble/hum/CTCSS below the voice band
-#   lowpass=3800   -> strip hiss above the radio voice band (~300-3400 Hz)
-#   afftdn         -> FFT-based broadband noise reduction
-#   dynaudnorm     -> dynamically boost quiet speech to a consistent level
-#   alimiter       -> hard-limit peaks to avoid clipping distortion
-# Override the whole chain via WHISPER_AUDIO_FILTER (empty string disables it).
+# Voice-enhancement chain for narrowband FM / scanner audio (VAD stays enabled).
+# Light denoise + compand leveling — tuned against real dispatch clips (burning
+# complaint, structure fire, fall/head injury) without heavy EQ/dynaudnorm that
+# caused "burning"->"Vernon" or "structure fire"->"Storkshire Fire".
+# Override via WHISPER_AUDIO_FILTER (empty string disables ffmpeg filtering).
 DEFAULT_AUDIO_FILTER = (
-    "highpass=f=200,"
-    "lowpass=f=3800,"
-    "afftdn=nf=-25,"
-    "dynaudnorm=f=200:g=15:p=0.9:m=10,"
+    "highpass=f=180,"
+    "lowpass=f=4000,"
+    "afftdn=nf=-24,"
+    "compand=attacks=0.03:decays=0.3:points=-80/-80|-50/-35|-30/-18|-8/-6|0/-2,"
     "alimiter=limit=0.95"
 )
 
@@ -245,9 +244,9 @@ def build_decode_kwargs(
         kwargs["vad_filter"] = True
         kwargs["vad_parameters"] = dict(
             # Lower threshold keeps weak/quiet transmissions; trim only clear dead air.
-            threshold=_env_float("WHISPER_VAD_THRESHOLD", 0.35),
-            min_silence_duration_ms=int(_env_float("WHISPER_VAD_MIN_SILENCE_MS", 500)),
-            speech_pad_ms=int(_env_float("WHISPER_VAD_SPEECH_PAD_MS", 300)),
+            threshold=_env_float("WHISPER_VAD_THRESHOLD", 0.30),
+            min_silence_duration_ms=int(_env_float("WHISPER_VAD_MIN_SILENCE_MS", 350)),
+            speech_pad_ms=int(_env_float("WHISPER_VAD_SPEECH_PAD_MS", 650)),
         )
 
     return kwargs
