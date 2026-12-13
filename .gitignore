@@ -165,3 +165,7 @@ cython_debug/
 
 # Local SSH keys + host connection notes (never commit)
 ops-private/
+
+# Local transcript comparison runs
+/_compare/
+/_compare_apple/
